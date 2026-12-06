@@ -1,0 +1,2153 @@
+openapi: 3.1.0
+info:
+  title: MCQUEENLINK TUNNEL Control API
+  version: 0.9.0-phase9-networking-relay
+  description: |
+    Self-hosted control plane REST & WebSocket API for MCQUEENLINK TUNNEL.
+    All protected endpoints require Bearer authentication and enforce server-side
+    organization-level tenant isolation via the `X-Organization-ID` header.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local Debian / Docker Compose development server
+
+security:
+  - bearerAuth: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Short-lived HS256 JWT access token issued by `/api/v1/auth/login` or `/api/v1/auth/refresh`,
+        scoped API token (`mql_...`, validated via SHA-256 hash lookup in PostgreSQL),
+        or explicit development token when `APP_ENV=development` and `DEV_AUTH_ENABLED=true`.
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: mql_refresh_token
+      description: HttpOnly, Secure (in HTTPS), SameSite=Lax rotating refresh session cookie scoped to `/api/v1/auth`.
+
+  parameters:
+    OrganizationHeader:
+      name: X-Organization-ID
+      in: header
+      required: false
+      description: Target organization ID. Verified server-side against user membership; defaults to the token's primary organization if omitted.
+      schema:
+        type: string
+        example: org_mcqueen_homelab
+    PageParam:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSizeParam:
+      name: pageSize
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+
+  schemas:
+    ResponseMeta:
+      type: object
+      required: [mode, timestamp, requestId]
+      properties:
+        mode:
+          type: string
+          enum: [live-backend]
+        timestamp:
+          type: string
+          format: date-time
+        requestId:
+          type: string
+        notice:
+          type: string
+    Pagination:
+      type: object
+      required: [page, pageSize, total, totalPages]
+      properties:
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        total:
+          type: integer
+        totalPages:
+          type: integer
+    ApiError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        field:
+          type: string
+    ErrorEnvelope:
+      type: object
+      required: [ok, meta, error]
+      properties:
+        ok:
+          type: boolean
+          const: false
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+        error:
+          $ref: '#/components/schemas/ApiError'
+    HealthStatus:
+      type: object
+      required: [status, service, version, environment, database, uptimeSec]
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded]
+        service:
+          type: string
+        version:
+          type: string
+        environment:
+          type: string
+        database:
+          type: string
+          enum: [connected, unreachable, unconfigured]
+        uptimeSec:
+          type: integer
+    Organization:
+      type: object
+      required: [id, name, slug, plan, region, status, isPersonal, ownerUserId, createdAt, memberCount]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        slug:
+          type: string
+        description:
+          type: string
+        avatarUrl:
+          type: string
+        plan:
+          type: string
+          example: Free Public Platform
+        region:
+          type: string
+        status:
+          type: string
+        isPersonal:
+          type: boolean
+        ownerUserId:
+          type: string
+        role:
+          type: string
+          enum: [Super Admin, Organization Admin, Developer, Viewer]
+        createdAt:
+          type: string
+          format: date-time
+        memberCount:
+          type: integer
+    OrganizationMember:
+      type: object
+      required: [id, userId, organizationId, name, email, role, status, isOwner, mfaEnabled, joinedAt]
+      properties:
+        id: { type: string }
+        userId: { type: string }
+        organizationId: { type: string }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { type: string, enum: [Super Admin, Organization Admin, Developer, Viewer] }
+        status: { type: string, enum: [Active, Invited, Suspended] }
+        isOwner: { type: boolean }
+        mfaEnabled: { type: boolean }
+        joinedAt: { type: string, format: date-time }
+        lastActive: { type: string }
+    OrganizationInvitation:
+      type: object
+      required: [id, organizationId, email, role, status, invitedByEmail, expiresAt, createdAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        organizationName: { type: string }
+        email: { type: string, format: email }
+        role: { type: string, enum: [Organization Admin, Developer, Viewer] }
+        status: { type: string, enum: [Pending, Accepted, Rejected, Revoked, Expired] }
+        invitedByEmail: { type: string, format: email }
+        expiresAt: { type: string, format: date-time }
+        respondedAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+        devInviteToken:
+          type: string
+          description: Returned ONLY in development/test environments immediately upon create or resend.
+    TunnelRoute:
+      type: object
+      required: [id, hostname, pathPrefix, originAddress, enabled]
+      properties:
+        id:
+          type: string
+        hostname:
+          type: string
+        pathPrefix:
+          type: string
+        originAddress:
+          type: string
+        enabled:
+          type: boolean
+    Tunnel:
+      type: object
+      required: [id, organizationId, name, hostname, localOrigin, protocol, status, desiredState, observedState, enabled, createdAt, routes]
+      properties:
+        id:
+          type: string
+        organizationId:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        connectorId:
+          type: string
+        connectorName:
+          type: string
+        hostname:
+          type: string
+        domainId:
+          type: string
+        subdomain:
+          type: string
+        dnsReadinessStatus:
+          type: string
+          enum: [Pending DNS, Domain Verified (Pending Relay), Unconfigured]
+        localOrigin:
+          type: string
+        serviceAddress:
+          type: string
+          example: 127.0.0.1
+        servicePort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          example: 8080
+        servicePath:
+          type: string
+          example: /
+        protocol:
+          type: string
+          enum: [HTTP, HTTPS, WebSocket, HTTP/HTTPS, TCP]
+        status:
+          type: string
+          enum: [Connected, Disconnected, Connecting, Error, Disabled]
+        desiredState:
+          type: string
+          enum: [running, stopped]
+        observedState:
+          type: string
+          enum: [Configured, Waiting for connector, Pending, Offline]
+          description: Server-computed honest connection state. Never reports fake Connected/Active before Phase 5 connector handshake.
+        enabled:
+          type: boolean
+        requests24h:
+          type: integer
+        bandwidthGb:
+          type: number
+        errorRate:
+          type: number
+        latencyMs:
+          type: integer
+        lastHeartbeat:
+          type: string
+        lastConnectedAt:
+          type: string
+          format: date-time
+        startedAt:
+          type: string
+          format: date-time
+        stoppedAt:
+          type: string
+          format: date-time
+        restartedAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        routes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TunnelRoute'
+    TunnelEvent:
+      type: object
+      required: [id, organizationId, tunnelId, actorEmail, actorRole, eventType, desiredState, observedState, message, createdAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        tunnelId: { type: string }
+        actorId: { type: string }
+        actorEmail: { type: string }
+        actorRole: { type: string }
+        eventType:
+          type: string
+          enum: [tunnel.created, tunnel.updated, tunnel.hostname_updated, tunnel.connector_changed, tunnel.start_requested, tunnel.stop_requested, tunnel.restart_requested, tunnel.deleted]
+        desiredState:
+          type: string
+          enum: [running, stopped]
+        observedState:
+          type: string
+          enum: [Configured, Waiting for connector, Pending, Offline]
+        message: { type: string }
+        createdAt: { type: string, format: date-time }
+    CreateTunnelRequest:
+      type: object
+      required: [name, hostname]
+      properties:
+        id:
+          type: string
+          pattern: '^tnl_[a-zA-Z0-9_-]{4,48}$'
+        name:
+          type: string
+          minLength: 3
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 280
+        connectorId:
+          type: string
+        hostname:
+          type: string
+          example: grafana.home.example.com
+        domainId:
+          type: string
+        subdomain:
+          type: string
+        localOrigin:
+          type: string
+          example: http://127.0.0.1:3001
+        serviceAddress:
+          type: string
+          example: 127.0.0.1
+        servicePort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        servicePath:
+          type: string
+          default: /
+        protocol:
+          type: string
+          enum: [HTTP, HTTPS, WebSocket, HTTP/HTTPS, TCP]
+          default: HTTP
+        desiredState:
+          type: string
+          enum: [running, stopped]
+          default: running
+        enabled:
+          type: boolean
+          default: true
+    UpdateTunnelRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        connectorId:
+          type: string
+        hostname:
+          type: string
+        domainId:
+          type: string
+        subdomain:
+          type: string
+        localOrigin:
+          type: string
+        serviceAddress:
+          type: string
+        servicePort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        servicePath:
+          type: string
+        protocol:
+          type: string
+          enum: [HTTP, HTTPS, WebSocket, HTTP/HTTPS, TCP]
+        desiredState:
+          type: string
+          enum: [running, stopped]
+        enabled:
+          type: boolean
+    Connector:
+      type: object
+      required: [id, organizationId, name, platform, version, transport, status, publicKeyId]
+      properties:
+        id:
+          type: string
+        organizationId:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        os:
+          type: string
+          enum: [Linux, Windows]
+        platform:
+          type: string
+          enum: [Linux amd64, Linux arm64, Windows amd64]
+        version:
+          type: string
+        transport:
+          type: string
+        status:
+          type: string
+          enum: [Pending, Online, Offline, Revoked, Error, Degraded, Connecting]
+        ipAddress:
+          type: string
+        hostname:
+          type: string
+        publicKeyId:
+          type: string
+        tokenPrefix:
+          type: string
+        assignedTunnels:
+          type: integer
+        lastSeen:
+          type: string
+        lastHeartbeatAt:
+          type: string
+          format: date-time
+        heartbeatTimeoutSec:
+          type: integer
+          default: 90
+        registeredAt:
+          type: string
+          format: date-time
+        credentialIssuedAt:
+          type: string
+          format: date-time
+        credentialRotatedAt:
+          type: string
+          format: date-time
+        revokedAt:
+          type: string
+          format: date-time
+        revokedReason:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ConnectorEvent:
+      type: object
+      required: [id, organizationId, connectorId, eventType, status, message, createdAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        connectorId: { type: string }
+        actorId: { type: string }
+        actorEmail: { type: string }
+        actorRole: { type: string }
+        eventType:
+          type: string
+          enum: [connector.enrollment_created, connector.enrolled, connector.heartbeat, connector.updated, connector.token_rotated, connector.revoked, connector.deleted]
+        status:
+          type: string
+          enum: [Pending, Online, Offline, Revoked, Error]
+        message: { type: string }
+        createdAt: { type: string, format: date-time }
+    Domain:
+      type: object
+      required: [id, organizationId, domainName, status, verificationToken, certificateStatus]
+      properties:
+        id:
+          type: string
+        organizationId:
+          type: string
+        domainName:
+          type: string
+        status:
+          type: string
+        verificationToken:
+          type: string
+        certificateStatus:
+          type: string
+        certificateExpiry:
+          type: string
+        routedTunnels:
+          type: integer
+        createdAt:
+          type: string
+        dnsProvider:
+          type: string
+    OverviewAnalytics:
+      type: object
+      required: [organizationId, activeTunnels, totalTunnels, connectedAgents, totalAgents, totalRequests24h, bandwidthGb24h, failedRequests24h]
+      properties:
+        organizationId:
+          type: string
+        activeTunnels:
+          type: integer
+        totalTunnels:
+          type: integer
+        connectedAgents:
+          type: integer
+        totalAgents:
+          type: integer
+        totalRequests24h:
+          type: integer
+        bandwidthGb24h:
+          type: number
+        failedRequests24h:
+          type: integer
+        averageErrorRate:
+          type: number
+        averageLatencyMs:
+          type: integer
+        serverUptimeSec:
+          type: integer
+        generatedAt:
+          type: string
+          format: date-time
+    LogEntry:
+      type: object
+      required: [id, organizationId, timestamp, level, component, correlationId, message]
+      properties:
+        id:
+          type: string
+        organizationId:
+          type: string
+        tunnelId:
+          type: string
+        tunnelName:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+        level:
+          type: string
+          enum: [INFO, WARN, ERROR, DEBUG]
+        component:
+          type: string
+        correlationId:
+          type: string
+        message:
+          type: string
+    AccessPolicy:
+      type: object
+      required: [id, organizationId, name, authMode, action, priority, enabled, enforcementStatus, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        tunnelId: { type: string }
+        tunnelName: { type: string }
+        name: { type: string }
+        description: { type: string }
+        targetHostname: { type: string }
+        authMode:
+          type: string
+          enum: [public, authenticated, token, idp_unavailable]
+        action:
+          type: string
+          enum: [allow, deny, require_auth]
+        allowedIdentities:
+          type: array
+          items: { type: string }
+        requireOrgMembership: { type: boolean }
+        ipAllowCidrs:
+          type: array
+          items: { type: string }
+        ipDenyCidrs:
+          type: array
+          items: { type: string }
+        priority: { type: integer }
+        enabled: { type: boolean }
+        createdByUserId: { type: string }
+        createdByEmail: { type: string }
+        enforcementStatus:
+          type: string
+          enum: [Configured, Enforced, Unavailable]
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    AccessPolicyEvent:
+      type: object
+      required: [id, organizationId, policyId, actorEmail, eventType, message, createdAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        policyId: { type: string }
+        actorId: { type: string }
+        actorEmail: { type: string }
+        eventType: { type: string }
+        message: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        createdAt: { type: string, format: date-time }
+    IPRule:
+      type: object
+      required: [id, organizationId, cidr, ipVersion, mode, description, sortOrder, enabled, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        cidr: { type: string }
+        ipVersion: { type: integer, enum: [4, 6] }
+        mode: { type: string, enum: [Allowlist, Blocklist] }
+        description: { type: string }
+        sortOrder: { type: integer }
+        enabled: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    RateLimitRule:
+      type: object
+      required: [id, organizationId, name, scope, pathPattern, requestsPerMinute, windowSec, burst, action, enabled, enforcementStatus]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        tunnelId: { type: string }
+        tunnelName: { type: string }
+        name: { type: string }
+        scope: { type: string, enum: [per_ip, per_tunnel] }
+        pathPattern: { type: string }
+        requestsPerMinute: { type: integer }
+        windowSec: { type: integer }
+        burst: { type: integer }
+        action: { type: string, enum: [block_429, log_only] }
+        enabled: { type: boolean }
+        enforcementStatus: { type: string, enum: ['Control API Enforced', 'Edge Data Plane Pending'] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    SecurityEvent:
+      type: object
+      required: [id, category, severity, eventType, sourceIp, target, outcome, enforcementMode, message, createdAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        actorId: { type: string }
+        actorEmail: { type: string }
+        category: { type: string, enum: [auth, policy, ip_rule, rate_limit, api_token, session, idp] }
+        severity: { type: string, enum: [info, warning, critical] }
+        eventType: { type: string }
+        sourceIp: { type: string }
+        target: { type: string }
+        outcome: { type: string }
+        enforcementMode: { type: string, enum: [enforced, configured, simulated, unavailable] }
+        message: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        createdAt: { type: string, format: date-time }
+    APITokenSummary:
+      type: object
+      required: [id, organizationId, userId, name, tokenPrefix, scopes, expiresAt, status, createdAt]
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        userId: { type: string }
+        name: { type: string }
+        tokenPrefix: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        createdByEmail: { type: string }
+        expiresAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time }
+        status: { type: string, enum: [Active, Revoked, Expired] }
+        createdAt: { type: string, format: date-time }
+    ActiveSessionInfo:
+      type: object
+      required: [id, familyId, ipAddress, userAgent, isCurrent, status, createdAt, expiresAt]
+      properties:
+        id: { type: string }
+        familyId: { type: string }
+        ipAddress: { type: string }
+        userAgent: { type: string }
+        isCurrent: { type: boolean }
+        status: { type: string, enum: [Active] }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    PolicyEvaluationResult:
+      type: object
+      required: [allowed, decision, reason, enforcementMode, failClosed, clientIp, evaluatedSteps]
+      properties:
+        allowed: { type: boolean }
+        decision: { type: string, enum: [allow, deny, require_auth] }
+        reason: { type: string }
+        enforcementMode: { type: string, enum: [enforced, configured, unavailable] }
+        failClosed: { type: boolean }
+        matchedPolicyId: { type: string }
+        matchedPolicyName: { type: string }
+        matchedRule: { type: string }
+        clientIp: { type: string }
+        resolvedIdentity: { type: string }
+        idpStatus: { type: string }
+        evaluatedSteps:
+          type: array
+          items:
+            type: object
+            required: [stage, outcome, detail]
+            properties:
+              stage: { type: string }
+              outcome: { type: string }
+              detail: { type: string }
+    SecurityOverviewResponse:
+      type: object
+      required: [organizationId, summary, protectionMatrix, identityProvider, recentSecurityEvents, recentLogins, suspiciousAlerts, activeSessions, recentAuditEvents]
+      properties:
+        organizationId: { type: string }
+        summary:
+          type: object
+          required: [activePolicies, totalPolicies, enabledIpRules, enabledRateLimits, activeApiTokens, activeSessions, suspiciousAlerts7d]
+          properties:
+            activePolicies: { type: integer }
+            totalPolicies: { type: integer }
+            enabledIpRules: { type: integer }
+            enabledRateLimits: { type: integer }
+            activeApiTokens: { type: integer }
+            activeSessions: { type: integer }
+            suspiciousAlerts7d: { type: integer }
+        protectionMatrix:
+          type: array
+          items:
+            type: object
+            required: [key, label, category, status, enforcementScope, summary]
+            properties:
+              key: { type: string }
+              label: { type: string }
+              category: { type: string }
+              status: { type: string, enum: [Enforced, Configured, Simulated, Unavailable] }
+              enforcementScope: { type: string }
+              summary: { type: string }
+        identityProvider:
+          type: object
+          required: [mode, status, supportedAuthModes, message]
+          properties:
+            mode: { type: string }
+            issuer: { type: string }
+            status: { type: string, enum: [Unavailable, Configured] }
+            supportedAuthModes:
+              type: array
+              items: { type: string }
+            message: { type: string }
+        recentSecurityEvents:
+          type: array
+          items: { $ref: '#/components/schemas/SecurityEvent' }
+        recentLogins:
+          type: array
+          items: { $ref: '#/components/schemas/SecurityEvent' }
+        suspiciousAlerts:
+          type: array
+          items: { $ref: '#/components/schemas/SecurityEvent' }
+        activeSessions:
+          type: array
+          items: { $ref: '#/components/schemas/ActiveSessionInfo' }
+        recentAuditEvents:
+          type: array
+          items: { type: object, additionalProperties: true }
+
+paths:
+  /api/v1/health:
+    get:
+      summary: Server and PostgreSQL health check
+      security: []
+      responses:
+        '200':
+          description: Control server and PostgreSQL pool are healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data: { $ref: '#/components/schemas/HealthStatus' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '503':
+          description: Database connectivity degraded
+
+  /api/v1/organizations:
+    get:
+      summary: List organizations the authenticated caller belongs to
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated list of authorized organizations
+        '401':
+          description: Missing or invalid authentication token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/tunnels:
+    get:
+      summary: List tunnels belonging to the active organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: desiredState
+          in: query
+          schema: { type: string, enum: [running, stopped] }
+        - name: observedState
+          in: query
+          schema: { type: string, enum: [Configured, Waiting for connector, Pending, Offline] }
+        - name: sortBy
+          in: query
+          schema: { type: string, enum: [createdAt, name, requests24h, latencyMs, status] }
+        - name: sortDir
+          in: query
+          schema: { type: string, enum: [asc, desc] }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated organization tunnels
+        '401':
+          description: Unauthorized
+        '403':
+          description: Cross-tenant access denied
+    post:
+      summary: Create a new tunnel and default route
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTunnelRequest' }
+      responses:
+        '201':
+          description: Tunnel created
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden (role or organization mismatch)
+        '409':
+          description: Conflict (duplicate tunnel ID or hostname)
+        '422':
+          description: Validation error
+
+  /api/v1/tunnels/{id}:
+    get:
+      summary: Retrieve a single tunnel by ID within the active organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel record
+        '404':
+          description: Tunnel not found in organization
+    patch:
+      summary: Partially update tunnel configuration or enable/disable state
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateTunnelRequest' }
+      responses:
+        '200':
+          description: Updated tunnel record
+        '404':
+          description: Tunnel not found
+        '422':
+          description: Validation error
+    delete:
+      summary: Delete a tunnel and cascade its routes
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel deleted (Organization Admin / Super Admin only)
+        '403':
+          description: Forbidden (Viewer and Developer roles cannot delete tunnels)
+        '404':
+          description: Tunnel not found
+
+  /api/v1/tunnels/{id}/start:
+    post:
+      summary: Set tunnel desired state to running (recomputes honest observed state server-side)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel desired state set to running
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Tunnel not found in active organization
+
+  /api/v1/tunnels/{id}/stop:
+    post:
+      summary: Set tunnel desired state to stopped (observed state becomes Offline)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel desired state set to stopped
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Tunnel not found in active organization
+
+  /api/v1/tunnels/{id}/restart:
+    post:
+      summary: Request tunnel restart (records restart timestamp and lifecycle event)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel restart requested
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Tunnel not found in active organization
+
+  /api/v1/tunnels/{id}/events:
+    get:
+      summary: List paginated lifecycle events for a tunnel within the active organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated array of TunnelEvent records
+        '404':
+          description: Tunnel not found in active organization
+
+  /api/v1/connectors:
+    get:
+      summary: List connector agents in the active organization (evaluates heartbeat timeout expiry server-side)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, enum: [Pending, Online, Offline, Revoked, Error] }
+        - name: os
+          in: query
+          schema: { type: string, enum: [Linux, Windows] }
+        - name: platform
+          in: query
+          schema: { type: string, enum: [Linux amd64, Linux arm64, Windows amd64] }
+        - name: sortBy
+          in: query
+          schema: { type: string, enum: [createdAt, name, lastSeenAt, status, assignedTunnels] }
+        - name: sortDir
+          in: query
+          schema: { type: string, enum: [asc, desc] }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated connectors
+
+  /api/v1/connectors/enrollments:
+    post:
+      summary: Register a new connector in Pending status and issue a single-use SHA-256 hashed enrollment token (Cache-Control: no-store)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '201':
+          description: Connector created in Pending status and single-use enrollment token issued
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '409':
+          description: Duplicate connector name in organization
+        '422':
+          description: Invalid connector name or operating system
+
+  /api/v1/connectors/{id}:
+    get:
+      summary: Retrieve a single connector by ID within the active organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Connector record (never exposes plaintext enrollment or agent tokens)
+        '404':
+          description: Connector not found in active organization
+    patch:
+      summary: Rename a connector or update its description
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Connector updated
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Connector not found
+        '409':
+          description: Duplicate connector name in organization
+    delete:
+      summary: Permanently delete a connector and safely unbind associated tunnels (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Connector deleted and associated tunnels unbound
+        '403':
+          description: Forbidden (Viewer and Developer roles cannot delete connectors)
+        '404':
+          description: Connector not found
+
+  /api/v1/connectors/{id}/revoke:
+    post:
+      summary: Revoke connector credentials, marking status Revoked and blocking future enrollment and heartbeats
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Connector revoked
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Connector not found
+
+  /api/v1/connectors/{id}/rotate-token:
+    post:
+      summary: Rotate the connector agent token hash (immediately invalidating the prior token) and return the new one-time agent token (Cache-Control: no-store)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Agent credential rotated (one-time agentToken returned)
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Connector not found
+        '409':
+          description: Revoked connectors cannot rotate tokens
+
+  /api/v1/connectors/{id}/events:
+    get:
+      summary: List paginated connection and credential lifecycle events for a connector
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated array of ConnectorEvent records
+        '404':
+          description: Connector not found
+
+  /api/v1/agent/enroll:
+    post:
+      summary: Agent enrollment endpoint redeeming a single-use enrollment token for a long-lived agent bearer token (Cache-Control: no-store)
+      security: []
+      responses:
+        '200':
+          description: Enrollment redeemed; returns one-time agentToken (connector remains Pending until first heartbeat)
+        '401':
+          description: Invalid or expired enrollment token
+        '403':
+          description: Revoked credential or cross-organization enrollment attempt
+        '409':
+          description: Enrollment token has already been used
+
+  /api/v1/agent/heartbeat:
+    post:
+      summary: Agent heartbeat endpoint authenticated via Bearer agent token; transitions Pending/Offline connector to Online
+      security: []
+      responses:
+        '200':
+          description: Verified heartbeat recorded; connector status is Online
+        '401':
+          description: Missing, invalid, or rotated agent bearer credential
+        '403':
+          description: Revoked connector credential or mismatched organization/connector ID
+
+  /api/v1/domains:
+    get:
+      summary: List registered domains in the active organization with search, status filter, and sort
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: ['All', 'Pending Verification', 'Verified', 'DNS Misconfigured', 'Active', 'Disabled', 'Error']
+        - name: sortBy
+          in: query
+          schema: { type: string, enum: [name, status, createdAt] }
+        - name: sortDir
+          in: query
+          schema: { type: string, enum: [asc, desc] }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated domains with honest provider diagnostics notice
+    post:
+      summary: Register a customer domain in Pending Verification state and generate a cryptographically random DNS TXT challenge
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '201':
+          description: Domain created with active TXT verification challenge
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '409':
+          description: Domain already registered in org or verified/claimed by another organization
+        '422':
+          description: Invalid domain FQDN (rejects wildcards, IPs, URLs, loopback)
+
+  /api/v1/domains/{id}:
+    get:
+      summary: Fetch domain overview, active TXT challenge, DNS records, assigned tunnel hostnames, TLS metadata (no private keys), and domain activity events
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Full domain detail payload
+        '404':
+          description: Domain not found in active organization
+    delete:
+      summary: Safely delete a domain when no tunnel hostnames reference it (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Domain deleted
+        '403':
+          description: Forbidden (Viewer and Developer roles cannot delete domains)
+        '404':
+          description: Domain not found in active organization
+        '409':
+          description: Domain still has assigned tunnel hostnames
+
+  /api/v1/domains/{id}/verify:
+    post:
+      summary: Perform real DNS TXT lookup verification against _mcqueenlink-verification.<domain> or rotate challenge token
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Verification check result (Verified=true only when live TXT lookup matches active challenge hash)
+        '403':
+          description: Forbidden (Viewer role cannot trigger verification)
+        '404':
+          description: Domain not found
+        '409':
+          description: Domain already verified by another organization
+        '429':
+          description: Per-domain verification attempt rate limit exceeded
+
+  /api/v1/domains/{id}/dns-records:
+    get:
+      summary: List DNS configuration records for a domain (separates customer_instruction from provider_managed records)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Array of DNSRecord records
+        '404':
+          description: Domain not found
+    post:
+      summary: Create a validated DNS record (A, AAAA, CNAME, TXT, MX, SRV) for a domain
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: DNS record created (tagged customer_instruction when no external DNS provider is configured)
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '409':
+          description: Duplicate DNS record
+        '422':
+          description: Invalid DNS record type, value, priority, or TTL
+
+  /api/v1/domains/{id}/dns-records/{recordId}:
+    patch:
+      summary: Update an existing DNS record configuration for a domain
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: recordId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: DNS record updated
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Domain or DNS record not found
+        '422':
+          description: Validation error
+    delete:
+      summary: Delete a DNS record configuration from a domain
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: recordId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: DNS record deleted
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Domain or DNS record not found
+
+  /api/v1/domains/{id}/certificates:
+    get:
+      summary: List TLS certificate metadata for a domain (never returns or stores plaintext private keys)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Array of CertificateMetadata records (privateKeyStored=false)
+        '404':
+          description: Domain not found
+    post:
+      summary: Check or queue TLS certificate provisioning for a verified domain via configured ACME CA provider (never fakes Issued when unconfigured)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Certificate metadata updated (Not Configured when ACME CA env vars are unset)
+        '403':
+          description: Forbidden (Viewer role cannot request certificates)
+        '422':
+          description: Domain must be verified first or hostname does not belong to domain
+
+  /api/v1/tunnels/{id}/hostnames:
+    post:
+      summary: Assign a subdomain under a verified organization domain to a tunnel (enforces global hostname uniqueness)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Tunnel hostname binding created (Pending DNS status until CNAME is configured)
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Tunnel or domain not found
+        '409':
+          description: Hostname already assigned to another tunnel
+        '422':
+          description: Domain ownership is not verified or subdomain is invalid
+
+  /api/v1/tunnels/{id}/hostnames/{hostnameId}:
+    delete:
+      summary: Remove a tunnel hostname association
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: hostnameId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tunnel hostname association removed
+        '403':
+          description: Forbidden (Viewer role is read-only)
+        '404':
+          description: Tunnel or hostname binding not found
+
+  /api/v1/health/components:
+    get:
+      summary: Report truthful component-level infrastructure health (Backend API, PostgreSQL, Redis, WebSocket Hub, Connector Fleet, Public Edge Relay)
+      security: []
+      responses:
+        '200':
+          description: Component health inventory with Operational/Degraded/Offline/Not configured/Unknown states
+        '503':
+          description: Critical control-plane component offline
+
+  /api/v1/analytics/overview:
+    get:
+      summary: Retrieve bounded Phase 8 analytics overview (control-plane tunnel/connector counts + real recorded relay metrics + recent events)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: range
+          in: query
+          schema: { type: string, enum: [1h, 24h, 7d, 30d, custom] }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Overview metrics summary with explicit relay availability flags
+        '422':
+          description: Invalid or unbounded (>90 days) date range
+
+  /api/v1/analytics/traffic:
+    get:
+      summary: Retrieve bounded time-series traffic, HTTP status/method distributions, per-tunnel breakdown, and GeoIP availability status
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: tunnelId
+          in: query
+          schema: { type: string }
+        - name: range
+          in: query
+          schema: { type: string, enum: [1h, 24h, 7d, 30d, custom] }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Traffic analytics snapshot (available=false when no relay measurements recorded)
+        '404':
+          description: Requested tunnelId not found in organization
+        '422':
+          description: Invalid or unbounded (>90 days) date range
+
+  /api/v1/analytics/tunnels:
+    get:
+      summary: Retrieve per-tunnel control-plane status and recorded traffic metrics within a bounded range
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: range
+          in: query
+          schema: { type: string, enum: [1h, 24h, 7d, 30d, custom] }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Per-tunnel analytics summary
+
+  /api/v1/analytics/connectors:
+    get:
+      summary: Retrieve truthful connector fleet health, 90s heartbeat freshness, offline transitions, reconnection events, and chronological heartbeat history
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: range
+          in: query
+          schema: { type: string, enum: [1h, 24h, 7d, 30d, custom] }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Connector heartbeat monitoring snapshot (without fabricated CPU/RAM/NIC metrics)
+
+  /api/v1/logs:
+    get:
+      summary: List redacted structured control-plane and tunnel logs for the active organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: level
+          in: query
+          schema: { type: string, enum: [ALL, INFO, WARN, ERROR, DEBUG] }
+        - name: category
+          in: query
+          schema: { type: string, enum: [all, authentication, organization, tunnel, connector, domain_dns, security, api, system] }
+        - name: tunnelId
+          in: query
+          schema: { type: string }
+        - name: connectorId
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: search
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated redacted structured logs
+        '422':
+          description: Invalid level, category, or date range
+
+  /api/v1/logs/{id}:
+    get:
+      summary: Retrieve a single redacted structured log entry within the active organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Redacted structured log detail
+        '404':
+          description: Log entry not found in active organization
+
+  /api/v1/ws:
+    get:
+      summary: Authenticated, organization-scoped WebSocket event stream
+      description: |
+        Upgrades to WebSocket after verifying Bearer token (via `Authorization` header or `?token=`)
+        and verifying membership in the requested `organizationId` (header or query parameter).
+        Pushes versioned events: `system.connected`, `tunnel.status`, `connector.health`,
+        `traffic.update`, `notification.created`, `log.entry`, `security.event`, and `dashboard.refresh`.
+      parameters:
+        - name: organizationId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: token
+          in: query
+          required: false
+          description: Bearer token fallback for browser WebSocket APIs that cannot attach custom Authorization headers.
+          schema: { type: string }
+      responses:
+        '101':
+          description: Switching Protocols to WebSocket
+        '401':
+          description: Unauthenticated WebSocket upgrade rejected
+        '403':
+          description: Caller is not authorized for the requested organization
+
+  /api/v1/auth/register:
+    post:
+      summary: Register a new free MCQUEENLINK user account and personal workspace
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fullName, email, password, confirmPassword, acceptTerms]
+              properties:
+                fullName: { type: string, minLength: 2, maxLength: 80 }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10, maxLength: 128 }
+                confirmPassword: { type: string }
+                workspaceName: { type: string, maxLength: 80 }
+                acceptTerms: { type: boolean }
+      responses:
+        '201':
+          description: Account and personal Free Public Platform workspace created (Organization Admin role)
+        '409':
+          description: Duplicate email address
+        '422':
+          description: Validation error (weak password, invalid email, terms not accepted)
+        '429':
+          description: Rate limit exceeded
+
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate with email and Argon2id password, issuing access JWT and HttpOnly refresh cookie
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Authenticated session returned with Set-Cookie for rotating refresh token
+        '401':
+          description: Invalid credentials
+        '403':
+          description: Email not verified (`EMAIL_NOT_VERIFIED`) or account suspended
+        '429':
+          description: Rate limit exceeded
+
+  /api/v1/auth/refresh:
+    post:
+      summary: Rotate HttpOnly refresh cookie and issue a fresh short-lived HS256 access token
+      security:
+        - refreshCookie: []
+      description: |
+        Protected by CSRF Origin / `X-Requested-With: XMLHttpRequest` verification.
+        Reusing an already-rotated or revoked refresh token immediately revokes the entire session family.
+      responses:
+        '200':
+          description: Fresh access token and rotated HttpOnly refresh cookie
+        '401':
+          description: Missing, expired, revoked, or replayed refresh token
+        '403':
+          description: CSRF origin check failed
+
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke current refresh session server-side and clear HttpOnly refresh cookie
+      security:
+        - refreshCookie: []
+      responses:
+        '200':
+          description: Session revoked and cookie cleared
+        '403':
+          description: CSRF origin check failed
+
+  /api/v1/auth/verify-email:
+    post:
+      summary: Redeem a single-use email verification token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Account email verified
+        '400':
+          description: Token invalid, already used, or expired
+
+  /api/v1/auth/forgot-password:
+    post:
+      summary: Request a single-use password reset token (non-enumerating response)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: Generic confirmation issued regardless of email existence
+
+  /api/v1/auth/reset-password:
+    post:
+      summary: Redeem a single-use password reset token, update Argon2id hash, and revoke active sessions
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password, confirmPassword]
+              properties:
+                token: { type: string }
+                password: { type: string, minLength: 10, maxLength: 128 }
+                confirmPassword: { type: string }
+      responses:
+        '200':
+          description: Password updated and all prior refresh sessions revoked
+        '400':
+          description: Reset token invalid, already used, or expired
+        '422':
+          description: Weak password or password mismatch
+
+  /api/v1/auth/me:
+    get:
+      summary: Return current authenticated user profile and server-verified organization memberships
+      responses:
+        '200':
+          description: Authenticated principal profile and workspaces
+        '401':
+          description: Missing, expired, or invalid Bearer access token
+
+  /api/v1/organizations/{id}:
+    get:
+      summary: Get organization detail, resource counts, owner summary, and recent audit events
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Organization detail }
+        '403': { description: Caller is not a member of the organization }
+        '404': { description: Organization not found }
+    patch:
+      summary: Update organization profile (name, description, avatarUrl, region) — Organization Admin only
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Updated organization }
+        '403': { description: Requires Organization Admin role }
+        '422': { description: Validation error (e.g. invalid name or unsafe avatarUrl) }
+    delete:
+      summary: Permanently delete a non-personal organization — Organization Owner only
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Organization deleted }
+        '400': { description: Personal workspace cannot be deleted }
+        '403': { description: Only the organization owner can delete this organization }
+
+  /api/v1/organizations/{id}/transfer-ownership:
+    post:
+      summary: Transfer organization ownership to an active member (promotes target to Organization Admin)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Ownership transferred }
+        '403': { description: Only the current organization owner can transfer ownership }
+
+  /api/v1/organizations/{id}/members:
+    get:
+      summary: List active members of the organization
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Array of OrganizationMember }
+        '403': { description: Caller is not a member of the organization }
+
+  /api/v1/organizations/{id}/members/{userId}:
+    patch:
+      summary: Update a member role (Organization Admin / Developer / Viewer). Blocks self-role changes, Super Admin assignment, and demoting owner or last admin.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Member role updated }
+        '403': { description: Insufficient privileges or self-role modification blocked }
+        '409': { description: Owner or last-admin protection triggered }
+        '422': { description: Invalid role or attempted Super Admin assignment }
+    delete:
+      summary: Remove a member from the organization (or voluntary self-leave for non-owners). Blocks removing owner or last admin.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Member removed }
+        '403': { description: Insufficient privileges }
+        '409': { description: Owner or last-admin protection triggered }
+
+  /api/v1/organizations/{id}/invitations:
+    get:
+      summary: List invitations for the organization — Organization Admin only
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Array of OrganizationInvitation }
+        '403': { description: Requires Organization Admin role }
+    post:
+      summary: Create a single-use expiring SHA-256 hashed invitation token — Organization Admin only
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201': { description: Invitation created (Cache-Control: no-store) }
+        '403': { description: Requires Organization Admin role }
+        '409': { description: User already a member or pending invite already exists }
+        '422': { description: Invalid email or disallowed role (e.g. Super Admin) }
+
+  /api/v1/organizations/{id}/invitations/{invitationId}/resend:
+    post:
+      summary: Rotate invitation token hash (invalidating prior token) and extend expiry — Organization Admin only
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: invitationId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Invitation rotated and resent }
+        '403': { description: Requires Organization Admin role }
+        '409': { description: Invitation is no longer pending }
+
+  /api/v1/organizations/{id}/invitations/{invitationId}:
+    delete:
+      summary: Revoke a pending invitation — Organization Admin only
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: invitationId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Invitation revoked }
+        '403': { description: Requires Organization Admin role }
+        '409': { description: Invitation is no longer pending }
+
+  /api/v1/invitations/mine:
+    get:
+      summary: List pending non-expired invitations addressed to the authenticated user's email
+      responses:
+        '200': { description: Array of pending OrganizationInvitation records }
+        '401': { description: Authentication required }
+
+  /api/v1/invitations/{token}/accept:
+    post:
+      summary: Redeem a single-use invitation token to join the organization (recipient email must match authenticated user)
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Invitation accepted and membership created }
+        '400': { description: Invitation token malformed or expired }
+        '403': { description: Authenticated email does not match invitation recipient }
+        '409': { description: Invitation already used, rejected, or revoked }
+
+  /api/v1/invitations/{token}/reject:
+    post:
+      summary: Decline a pending single-use invitation token (recipient email must match authenticated user)
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Invitation rejected }
+        '400': { description: Invitation token malformed or expired }
+        '403': { description: Authenticated email does not match invitation recipient }
+        '409': { description: Invitation already used, rejected, or revoked }
+
+  /api/v1/security/overview:
+    get:
+      summary: Security posture overview, protection enforcement matrix, external IdP status, sessions, recent logins, security events, and recent audit events
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '200':
+          description: Security overview snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data: { $ref: '#/components/schemas/SecurityOverviewResponse' }
+        '403': { description: Caller is not a member of the active organization or lacks security:read scope }
+
+  /api/v1/security/policies:
+    get:
+      summary: List organization access policies ordered deterministically by priority (ascending)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '200': { description: Array of AccessPolicy records }
+    post:
+      summary: Create an organization- or tunnel-scoped access policy (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '201': { description: AccessPolicy created }
+        '403': { description: Requires Organization Admin / Super Admin and security:write scope }
+        '409': { description: Duplicate policy name in organization }
+        '422': { description: Validation error (invalid authMode, action, priority, or CIDR) }
+
+  /api/v1/security/policies/{id}:
+    patch:
+      summary: Edit, reorder priority, or toggle an access policy (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: AccessPolicy updated }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '404': { description: AccessPolicy not found in organization }
+        '422': { description: Validation error }
+    delete:
+      summary: Delete an access policy safely (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: AccessPolicy deleted }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '404': { description: AccessPolicy not found in organization }
+
+  /api/v1/security/policies/{id}/events:
+    get:
+      summary: List lifecycle audit events for a specific access policy
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Array of AccessPolicyEvent records }
+        '404': { description: AccessPolicy not found in organization }
+
+  /api/v1/security/policies/evaluate:
+    post:
+      summary: Deterministic fail-closed policy evaluation dry-run against organization IP rules, tunnel/hostname policies, and IdP availability
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '200':
+          description: Deterministic fail-closed PolicyEvaluationResult
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data: { $ref: '#/components/schemas/PolicyEvaluationResult' }
+
+  /api/v1/security/ip-rules:
+    get:
+      summary: List dual-stack IPv4 and IPv6 CIDR access rules for the organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '200': { description: Array of IPRule records }
+    post:
+      summary: Create an IPv4 or IPv6 CIDR allowlist/blocklist rule (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '201': { description: IPRule persisted with canonical masked CIDR and ipVersion }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '409': { description: Duplicate CIDR/mode rule in organization }
+        '422': { description: Malformed IPv4 or IPv6 CIDR }
+
+  /api/v1/security/ip-rules/{id}:
+    patch:
+      summary: Update, reorder, or toggle an IP access rule (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: IPRule updated }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '404': { description: IPRule not found }
+        '422': { description: Validation error }
+    delete:
+      summary: Delete an IP access rule (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: IPRule deleted }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '404': { description: IPRule not found }
+
+  /api/v1/security/rate-limits:
+    get:
+      summary: List Control API and edge-configured rate limit rules for the organization
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '200': { description: Array of RateLimitRule records }
+    post:
+      summary: Create a rate limit rule (Organization Admin / Super Admin only; org-wide per_ip rules immediately enforce HTTP 429 on /api/v1/*)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '201': { description: RateLimitRule persisted }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '409': { description: Duplicate rule name in organization }
+        '422': { description: Invalid scope, pathPattern, requestsPerMinute, windowSec, or burst }
+
+  /api/v1/security/rate-limits/{id}:
+    patch:
+      summary: Update or toggle a rate limit rule (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: RateLimitRule updated }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '404': { description: RateLimitRule not found }
+    delete:
+      summary: Delete a rate limit rule (Organization Admin / Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: RateLimitRule deleted }
+        '403': { description: Requires Organization Admin / Super Admin }
+        '404': { description: RateLimitRule not found }
+
+  /api/v1/security/events:
+    get:
+      summary: List paginated security events filtered by category, severity, or search
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: category
+          in: query
+          schema: { type: string }
+        - name: severity
+          in: query
+          schema: { type: string, enum: [info, warning, critical] }
+        - name: search
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200': { description: Paginated SecurityEvent array }
+
+  /api/v1/security/audit-logs:
+    get:
+      summary: List paginated append-only audit logs for the organization (strictly read-only; no PATCH/DELETE endpoints)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: search
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200': { description: Paginated read-only audit event history }
+
+  /api/v1/security/sessions:
+    get:
+      summary: List active refresh sessions for the authenticated user (Cache-Control: no-store)
+      responses:
+        '200': { description: Array of ActiveSessionInfo records }
+        '401': { description: Unauthorized }
+
+  /api/v1/security/sessions/{id}:
+    delete:
+      summary: Immediately revoke an active session family, invalidating its refresh cookie and access JWT
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Session revoked immediately }
+        '404': { description: Active session not found }
+
+  /api/v1/security/sessions/revoke-others:
+    post:
+      summary: Immediately revoke all other active sessions belonging to the authenticated user
+      responses:
+        '200': { description: Count of other active sessions terminated }
+
+  /api/v1/api-tokens:
+    get:
+      summary: List scoped API tokens for the organization (never exposes raw token or SHA-256 hash; Cache-Control: no-store)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '200': { description: Array of APITokenSummary records }
+    post:
+      summary: Mint a scoped organization API token stored as SHA-256 hash and return plaintextToken once (Cache-Control: no-store)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+      responses:
+        '201': { description: Minted API token returned once }
+        '403': { description: Viewer role cannot create API tokens }
+        '422': { description: Invalid name, scopes, or expiration days }
+
+  /api/v1/api-tokens/{id}:
+    delete:
+      summary: Permanently revoke an organization API token (Viewer role blocked)
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: API token revoked permanently }
+        '403': { description: Viewer role cannot revoke API tokens }
+        '404': { description: API token not found }
+
+  /api/v1/agent/config:
+    get:
+      summary: Synchronize assigned tunnel route configurations for an authenticated Connector Agent
+      description: Authenticates the connector via its persistent Bearer agent credential (`mql_agt_...`, verified by SHA-256 hash) and returns all tunnel routes bound to that connector within its organization.
+      parameters:
+        - $ref: '#/components/parameters/OrganizationHeader'
+        - name: connectorId
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200': { description: Synchronized connector tunnel route configurations }
+        '401': { description: Invalid or unrecognized agent credential token }
+        '403': { description: Revoked connector or cross-organization mismatch }
+
+  /api/v1/relay/status:
+    get:
+      summary: Retrieve truthful runtime and transport metadata for the Phase 9 Public Relay Engine
+      security: []
+      responses:
+        '200': { description: Public relay runtime status and transport descriptor (`mql-tunnel/v1`, `tls13-framed-tcp`) }
+

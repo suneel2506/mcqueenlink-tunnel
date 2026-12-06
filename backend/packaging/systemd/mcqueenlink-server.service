@@ -1,0 +1,25 @@
+[Unit]
+Description=MCQUEENLINK Tunnel Control Plane API Server (mcqueenlink-server)
+Documentation=https://mcqueenlink.com/docs/architecture
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mcqueenlink
+Group=mcqueenlink
+WorkingDirectory=/opt/mcqueenlink
+EnvironmentFile=/etc/mcqueenlink/server.env
+ExecStartPre=/usr/local/bin/mcqueenlink-server -validate-migrations -migrations-dir /opt/mcqueenlink/migrations
+ExecStart=/usr/local/bin/mcqueenlink-server -migrations-dir /opt/mcqueenlink/migrations
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/mcqueenlink/migrations /opt/mcqueenlink/api
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
